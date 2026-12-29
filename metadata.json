@@ -1,0 +1,6 @@
+{
+  "name": "NEXORA — Name Guessing Robot",
+  "description": "Challenge NEXORA, a witty AI robot detective who asks smart questions to guess your name within 5 minutes. Play in Banglish, Bangla, or English.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
