@@ -569,13 +569,15 @@ export async function handleClassifyRequest(
 ): Promise<HandlerResult> {
   try {
     const body = (rawBody ?? {}) as Record<string, unknown>;
-    const names: string[] = Array.isArray(body.names)
+    const rawNames: string[] = Array.isArray(body.names)
       ? body.names
           .filter((n: unknown): n is string => typeof n === "string")
           .map((n: string) => n.trim())
           .filter((n: string) => n.length >= 2 && n.length <= 24)
-          .slice(0, 150)
       : [];
+    const names = Array.from(
+      new Map(rawNames.map((nm) => [cleanEng(nm), nm])).values()
+    ).slice(0, 200);
 
     if (names.length === 0) {
       return {

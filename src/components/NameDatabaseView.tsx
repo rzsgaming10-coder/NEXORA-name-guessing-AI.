@@ -1,6 +1,6 @@
 import { FormEvent, useMemo, useState } from "react";
 import { ArrowLeft, Loader2, Plus, Search, Sparkles, Upload } from "lucide-react";
-import { NameEntry, inferNameTraits } from "../data/bdNamesIndex";
+import { BUILT_IN_BD_NAMES, NameEntry, inferNameTraits } from "../data/bdNamesIndex";
 import { UIStrings } from "../lib/i18n";
 
 interface NameDatabaseViewProps {
@@ -12,6 +12,21 @@ interface NameDatabaseViewProps {
   onUpdateCustomNames: (entries: NameEntry[]) => number;
 }
 
+const BUILT_IN_LOOKUP = new Map<
+  string,
+  { gender: "m" | "f" | "u"; origin: NameEntry["origin"] }
+>();
+for (const entry of BUILT_IN_BD_NAMES) {
+  const k = entry.name.trim().toLowerCase().replace(/[^a-z]/g, "");
+  if (k && !BUILT_IN_LOOKUP.has(k)) {
+    BUILT_IN_LOOKUP.set(k, { gender: entry.gender, origin: entry.origin });
+  }
+}
+
+function waitMs(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
 async function classifyNamesWithAI(
   rawNames: string[]
 ): Promise<Array<{ name: string; gender: "m" | "f" | "u"; origin: NameEntry["origin"] }>> {
@@ -20,9 +35,24 @@ async function classifyNamesWithAI(
     gender: "m" | "f" | "u";
     origin: NameEntry["origin"];
   }> = [];
+  const unknownNames: string[] = [];
 
-  for (let i = 0; i < rawNames.length; i += 120) {
-    const chunk = rawNames.slice(i, i + 120);
+  // Reuse verified gender & origin already present in our built-in 2,115+ database
+  // so we never waste Gemini API quota re-classifying known names!
+  for (const nm of rawNames) {
+    const k = nm.trim().toLowerCase().replace(/[^a-z]/g, "");
+    const known = BUILT_IN_LOOKUP.get(k);
+    if (known) {
+      results.push({ name: nm, gender: known.gender, origin: known.origin });
+    } else {
+      unknownNames.push(nm);
+    }
+  }
+
+  const CHUNK_SIZE = 180;
+  for (let i = 0; i < unknownNames.length; i += CHUNK_SIZE) {
+    if (i > 0) await waitMs(1000); // Stay safely under Free Tier RPM limits
+    const chunk = unknownNames.slice(i, i + CHUNK_SIZE);
     const res = await fetch("/api/nexora/classify", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
