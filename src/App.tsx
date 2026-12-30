@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { TopBar, AppView } from "./components/TopBar";
+import { onAuthStateChanged } from "firebase/auth";
+import { TopBar, AppView, TopBarUser } from "./components/TopBar";
 import { TitleScreen } from "./components/TitleScreen";
 import { GameArena } from "./components/GameArena";
 import { ResultScreen } from "./components/ResultScreen";
@@ -8,12 +9,14 @@ import { NameDatabaseView } from "./components/NameDatabaseView";
 import {
   BUILT_IN_BD_NAMES,
   NameEntry,
-  getAllNames,
   inferNameTraits,
-  saveCustomName,
-  saveCustomNamesBulk,
-  updateCustomNames,
 } from "./data/bdNamesIndex";
+import {
+  auth,
+  authFetch,
+  logOut,
+  signInWithGoogle,
+} from "./lib/firebase";
 import {
   applyChoiceAnswer,
   applyDynamicLetterAnswer,
@@ -58,10 +61,13 @@ export default function App() {
   const [gameState, setGameState] = useState<GameState>("TITLE_MENU");
   const [soundEnabled, setSoundEnabled] = useState(true);
 
-  const [allNames, setAllNames] = useState<NameEntry[]>(() => getAllNames());
+  const [allNames, setAllNames] = useState<NameEntry[]>(BUILT_IN_BD_NAMES);
+  const [authUser, setAuthUser] = useState<TopBarUser | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [syncError, setSyncError] = useState<string | null>(null);
   const [remainingSeconds, setRemainingSeconds] = useState(TOTAL_SECONDS);
   const [engineState, setEngineState] = useState<EngineState>(
-    () => createInitialEngineState(allNames).state
+    () => createInitialEngineState(BUILT_IN_BD_NAMES).state
   );
   const [undoStack, setUndoStack] = useState<UndoSnapshot[]>([]);
   const [chatHistory, setChatHistory] = useState<ChatTurn[]>([]);
@@ -90,6 +96,77 @@ export default function App() {
   remainingRef.current = remainingSeconds;
 
   const copy = UI_COPY[language];
+
+  const refreshGlobalNames = useCallback(async () => {
+    try {
+      const res = await fetch("/api/names");
+      if (!res.ok) return;
+      const data = await res.json().catch(() => ({}));
+      if (Array.isArray(data?.names) && data.names.length > 0) {
+        setAllNames(data.names as NameEntry[]);
+      }
+    } catch {
+      // Keep current list in memory if offline
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshGlobalNames();
+  }, [refreshGlobalNames]);
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (user) => {
+      setAuthLoading(false);
+      if (!user) {
+        setAuthUser(null);
+        setGameRecords(loadGameHistory());
+        return;
+      }
+
+      setAuthUser({
+        uid: user.uid,
+        displayName: user.displayName,
+        email: user.email,
+        photoURL: user.photoURL,
+      });
+
+      try {
+        await authFetch("/api/users/sync", { method: "POST" });
+        const histRes = await authFetch("/api/history");
+        if (histRes.ok) {
+          const histData = await histRes.json().catch(() => ({}));
+          if (Array.isArray(histData?.records)) {
+            setGameRecords(histData.records as GameRecord[]);
+          }
+        }
+      } catch (err) {
+        console.error("Account sync error:", err);
+      }
+    });
+    return () => unsub();
+  }, []);
+
+  const handleSignIn = useCallback(async () => {
+    setSyncError(null);
+    try {
+      await signInWithGoogle();
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : "Could not sign in right now.";
+      if (!msg.includes("popup-closed-by-user")) {
+        setSyncError("Could not complete Google sign-in. Please try again.");
+      }
+    }
+  }, []);
+
+  const handleSignOut = useCallback(async () => {
+    setSyncError(null);
+    try {
+      await logOut();
+    } catch {
+      setSyncError("Could not sign out right now.");
+    }
+  }, []);
 
   useEffect(() => {
     soundEngine.enabled = soundEnabled;
@@ -127,9 +204,17 @@ export default function App() {
         questionsAsked,
         elapsedSeconds,
       };
-      setGameRecords(saveGameRecord(record));
+      if (authUser) {
+        setGameRecords((prev) => [record, ...prev].slice(0, 100));
+        void authFetch("/api/history", {
+          method: "POST",
+          body: JSON.stringify(record),
+        }).catch((err) => console.error("Failed to sync record:", err));
+      } else {
+        setGameRecords(saveGameRecord(record));
+      }
     },
-    [language]
+    [language, authUser]
   );
 
   useEffect(() => {
@@ -250,9 +335,7 @@ export default function App() {
 
   const startNewGame = useCallback(() => {
     soundEngine.newQuestion();
-    const freshNames = getAllNames();
-    setAllNames(freshNames);
-    const { state } = createInitialEngineState(freshNames);
+    const { state } = createInitialEngineState(allNames);
     setEngineState({ ...state, questionCount: 1 });
     setUndoStack([]);
     setChatHistory([]);
@@ -270,7 +353,8 @@ export default function App() {
     setLastGuessedBangla(undefined);
     setActiveView("game");
     setGameState("PLAYING");
-  }, []);
+    void refreshGlobalNames();
+  }, [allNames, refreshGlobalNames]);
 
   const commitTurn = useCallback(
     (nextUpdated: EngineState, answerLabel: string) => {
@@ -381,18 +465,23 @@ export default function App() {
         setLastGuessedName(guessed);
         setLastGuessedBangla(guessed);
 
-        // Save newly discovered non-built-in names permanently in localStorage!
-        const alreadyBuiltIn = BUILT_IN_BD_NAMES.some(
+        // Save newly discovered non-built-in names globally when signed in
+        const alreadyInList = allNames.some(
           (n) => cleanEng(n.name) === cleanEng(guessed)
         );
-        if (!alreadyBuiltIn) {
+        if (!alreadyInList && authUser) {
           const entry = inferNameTraits(
             guessed,
             engineState.inferredGender,
             engineState.inferredOrigin
           );
-          saveCustomName(entry);
-          setAllNames(getAllNames());
+          setAllNames((prev) => [entry, ...prev]);
+          void authFetch("/api/names", {
+            method: "POST",
+            body: JSON.stringify(entry),
+          })
+            .then(() => refreshGlobalNames())
+            .catch((err) => console.error("Failed to save discovered name:", err));
         }
         setGameState("WON_BY_NEXORA");
         recordOutcome("nexora_won", engineState.questionCount, elapsed, guessed);
@@ -457,6 +546,8 @@ export default function App() {
       aiQueue,
       copy.confirmNo,
       recordOutcome,
+      authUser,
+      refreshGlobalNames,
     ]
   );
 
@@ -479,26 +570,51 @@ export default function App() {
         engineState.inferredGender,
         engineState.inferredOrigin
       );
-      saveCustomName(entry);
-      setAllNames(getAllNames());
       setLearnedName(entry.name);
+
+      if (authUser) {
+        setAllNames((prev) => {
+          const exists = prev.some(
+            (n) => cleanEng(n.name) === cleanEng(entry.name) && n.gender === entry.gender
+          );
+          return exists ? prev : [entry, ...prev];
+        });
+        void authFetch("/api/names", {
+          method: "POST",
+          body: JSON.stringify(entry),
+        })
+          .then(() => refreshGlobalNames())
+          .catch((err) => console.error("Failed to save revealed name:", err));
+      }
 
       setGameRecords((prev) => {
         if (prev.length === 0) return prev;
-        const updated = [...prev];
-        updated[0] = { ...updated[0], actualName: entry.name };
-        try {
-          localStorage.setItem(
-            "nexora_game_history_v1",
-            JSON.stringify(updated)
-          );
-        } catch {
-          // ignore
+        const latest = prev[0];
+        const updated = [{ ...latest, actualName: entry.name }, ...prev.slice(1)];
+        if (authUser) {
+          void authFetch(`/api/history/${encodeURIComponent(latest.id)}`, {
+            method: "PATCH",
+            body: JSON.stringify({ actualName: entry.name }),
+          }).catch((err) => console.error("Failed to update record:", err));
+        } else {
+          try {
+            localStorage.setItem(
+              "nexora_game_history_v1",
+              JSON.stringify(updated)
+            );
+          } catch {
+            // ignore
+          }
         }
         return updated;
       });
     },
-    [engineState.inferredGender, engineState.inferredOrigin]
+    [
+      engineState.inferredGender,
+      engineState.inferredOrigin,
+      authUser,
+      refreshGlobalNames,
+    ]
   );
 
   const handleTeachAndFinish = useCallback(
@@ -512,8 +628,20 @@ export default function App() {
         engineState.inferredGender,
         engineState.inferredOrigin
       );
-      saveCustomName(entry);
-      setAllNames(getAllNames());
+      if (authUser) {
+        setAllNames((prev) => {
+          const exists = prev.some(
+            (n) => cleanEng(n.name) === cleanEng(entry.name) && n.gender === entry.gender
+          );
+          return exists ? prev : [entry, ...prev];
+        });
+        void authFetch("/api/names", {
+          method: "POST",
+          body: JSON.stringify(entry),
+        })
+          .then(() => refreshGlobalNames())
+          .catch((err) => console.error("Failed to teach name:", err));
+      }
       setLearnedName(entry.name);
       setFinalElapsed(elapsed);
       recordOutcome("user_won", engineState.questionCount, elapsed, entry.name);
@@ -524,32 +652,70 @@ export default function App() {
       engineState.inferredOrigin,
       engineState.questionCount,
       recordOutcome,
+      authUser,
+      refreshGlobalNames,
     ]
   );
 
-  const handleAddCustomName = useCallback((entry: NameEntry) => {
-    soundEngine.tap();
-    saveCustomName(entry);
-    setAllNames(getAllNames());
-  }, []);
+  const handleAddCustomName = useCallback(
+    async (entry: NameEntry): Promise<boolean> => {
+      const res = await authFetch("/api/names", {
+        method: "POST",
+        body: JSON.stringify(entry),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.error || "Could not save name right now.");
+      }
+      const inserted = Number(data?.inserted || 0) > 0;
+      if (inserted) {
+        soundEngine.tap();
+        await refreshGlobalNames();
+      }
+      return inserted;
+    },
+    [refreshGlobalNames]
+  );
 
-  const handleBulkAddCustomNames = useCallback((entries: NameEntry[]) => {
-    const added = saveCustomNamesBulk(entries);
-    if (added > 0) {
-      soundEngine.victory();
-      setAllNames(getAllNames());
-    }
-    return added;
-  }, []);
+  const handleBulkAddCustomNames = useCallback(
+    async (entries: NameEntry[]): Promise<number> => {
+      const res = await authFetch("/api/names/bulk", {
+        method: "POST",
+        body: JSON.stringify({ entries }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.error || "Could not import names right now.");
+      }
+      const added = Number(data?.inserted || 0);
+      if (added > 0) {
+        soundEngine.victory();
+        await refreshGlobalNames();
+      }
+      return added;
+    },
+    [refreshGlobalNames]
+  );
 
-  const handleUpdateCustomNames = useCallback((entries: NameEntry[]) => {
-    const changed = updateCustomNames(entries);
-    if (changed > 0) {
-      soundEngine.victory();
-      setAllNames(getAllNames());
-    }
-    return changed;
-  }, []);
+  const handleUpdateCustomNames = useCallback(
+    async (entries: NameEntry[]): Promise<number> => {
+      const res = await authFetch("/api/names/bulk", {
+        method: "PATCH",
+        body: JSON.stringify({ entries }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.error || "Could not update names right now.");
+      }
+      const changed = Number(data?.updated || 0);
+      if (changed > 0) {
+        soundEngine.victory();
+        await refreshGlobalNames();
+      }
+      return changed;
+    },
+    [refreshGlobalNames]
+  );
 
   const handleSelectRules = () => {
     setActiveView("game");
@@ -564,8 +730,15 @@ export default function App() {
   };
 
   const handleClearHistory = () => {
-    clearGameHistory();
-    setGameRecords([]);
+    if (authUser) {
+      setGameRecords([]);
+      void authFetch("/api/history", { method: "DELETE" }).catch((err) =>
+        console.error("Failed to clear history:", err)
+      );
+    } else {
+      clearGameHistory();
+      setGameRecords([]);
+    }
   };
 
   return (
@@ -574,20 +747,44 @@ export default function App() {
         copy={copy}
         activeView={activeView}
         isPlaying={gameState === "PLAYING"}
+        user={authUser}
+        authLoading={authLoading}
+        onSignIn={handleSignIn}
+        onSignOut={handleSignOut}
         onSelectHome={() => {
           setActiveView("game");
           if (gameState !== "PLAYING") setGameState("TITLE_MENU");
         }}
         onSelectRules={handleSelectRules}
-        onSelectDatabase={() => setActiveView("database")}
+        onSelectDatabase={() => {
+          setActiveView("database");
+          void refreshGlobalNames();
+        }}
         onSelectHistory={() => setActiveView("history")}
         onPrimaryAction={startNewGame}
       />
+
+      {syncError && (
+        <div className="mx-auto mt-3 max-w-5xl px-4 sm:px-6 lg:px-8">
+          <div className="flex items-center justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs font-medium text-rose-800">
+            <span>{syncError}</span>
+            <button
+              type="button"
+              onClick={() => setSyncError(null)}
+              className="cursor-pointer font-semibold underline hover:text-rose-950"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
 
       {activeView === "database" ? (
         <NameDatabaseView
           copy={copy}
           names={allNames}
+          isSignedIn={Boolean(authUser)}
+          onSignIn={handleSignIn}
           onBack={() => setActiveView("game")}
           onAddName={handleAddCustomName}
           onBulkAddNames={handleBulkAddCustomNames}

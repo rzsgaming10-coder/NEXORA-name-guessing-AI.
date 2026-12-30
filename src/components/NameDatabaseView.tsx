@@ -1,15 +1,18 @@
-import { FormEvent, useMemo, useState } from "react";
-import { ArrowLeft, Loader2, Plus, Search, Sparkles, Upload } from "lucide-react";
+import { ChangeEvent, DragEvent, FormEvent, useMemo, useRef, useState } from "react";
+import { ArrowLeft, FileSpreadsheet, Loader2, LogIn, Plus, Search, Sparkles, Upload, X } from "lucide-react";
 import { BUILT_IN_BD_NAMES, NameEntry, inferNameTraits } from "../data/bdNamesIndex";
+import { ParsedCsvName, parseNamesFromCsv } from "../lib/csvParser";
 import { UIStrings } from "../lib/i18n";
 
 interface NameDatabaseViewProps {
   copy: UIStrings;
   names: NameEntry[];
+  isSignedIn: boolean;
+  onSignIn: () => void;
   onBack: () => void;
-  onAddName: (entry: NameEntry) => void;
-  onBulkAddNames: (entries: NameEntry[]) => number;
-  onUpdateCustomNames: (entries: NameEntry[]) => number;
+  onAddName: (entry: NameEntry) => Promise<boolean>;
+  onBulkAddNames: (entries: NameEntry[]) => Promise<number>;
+  onUpdateCustomNames: (entries: NameEntry[]) => Promise<number>;
 }
 
 const BUILT_IN_LOOKUP = new Map<
@@ -73,6 +76,8 @@ async function classifyNamesWithAI(
 export function NameDatabaseView({
   copy,
   names,
+  isSignedIn,
+  onSignIn,
   onBack,
   onAddName,
   onBulkAddNames,
@@ -83,14 +88,25 @@ export function NameDatabaseView({
   const [newName, setNewName] = useState("");
   const [newGender, setNewGender] = useState<"m" | "f" | "u">("m");
   const [newOrigin, setNewOrigin] = useState<NameEntry["origin"]>("muslim");
+  const [isSavingSingle, setIsSavingSingle] = useState(false);
+  const [singleNotice, setSingleNotice] = useState<string | null>(null);
+  const [singleError, setSingleError] = useState<string | null>(null);
   const [showBulk, setShowBulk] = useState(false);
   const [bulkText, setBulkText] = useState("");
   const [autoDetect, setAutoDetect] = useState(true);
   const [bulkGender, setBulkGender] = useState<"m" | "f" | "u">("u");
   const [bulkOrigin, setBulkOrigin] = useState<NameEntry["origin"]>("bangla");
   const [isClassifying, setIsClassifying] = useState(false);
+  const [bulkProgress, setBulkProgress] = useState<string | null>(null);
   const [bulkNotice, setBulkNotice] = useState<string | null>(null);
   const [bulkError, setBulkError] = useState<string | null>(null);
+  const [csvFileName, setCsvFileName] = useState<string | null>(null);
+  const [csvPreview, setCsvPreview] = useState<{
+    items: ParsedCsvName[];
+    detectedColumns: string[];
+  } | null>(null);
+  const [isDraggingCsv, setIsDraggingCsv] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const unlabeledCustomNames = useMemo(
     () => names.filter((n) => n.custom && n.gender === "u"),
@@ -108,74 +124,210 @@ export function NameDatabaseView({
     });
   }, [names, query, genderFilter]);
 
-  const handleAdd = (e: FormEvent) => {
+  const handleAdd = async (e: FormEvent) => {
     e.preventDefault();
+    setSingleNotice(null);
+    setSingleError(null);
     const trimmed = newName.trim();
     if (!trimmed) return;
-    onAddName(inferNameTraits(trimmed, newGender, newOrigin));
-    setNewName("");
+    if (!isSignedIn) {
+      setSingleError("Sign in with Google to add names to the global database.");
+      return;
+    }
+    setIsSavingSingle(true);
+    try {
+      const added = await onAddName(inferNameTraits(trimmed, newGender, newOrigin));
+      setSingleNotice(
+        added
+          ? `Added "${trimmed}" to the global database.`
+          : `"${trimmed}" is already in the global database.`
+      );
+      if (added) setNewName("");
+    } catch (err) {
+      setSingleError(
+        err instanceof Error ? err.message : "Could not save name right now."
+      );
+    } finally {
+      setIsSavingSingle(false);
+    }
+  };
+
+  const saveEntriesInChunks = async (entries: NameEntry[]): Promise<number> => {
+    const CHUNK = 500;
+    let totalAdded = 0;
+    const batches = Math.ceil(entries.length / CHUNK);
+    for (let i = 0; i < entries.length; i += CHUNK) {
+      const batchNo = Math.floor(i / CHUNK) + 1;
+      if (batches > 1) {
+        setBulkProgress(`Saving batch ${batchNo} of ${batches}...`);
+      }
+      const added = await onBulkAddNames(entries.slice(i, i + CHUNK));
+      totalAdded += added;
+    }
+    return totalAdded;
+  };
+
+  const clearCsvSelection = () => {
+    setCsvFileName(null);
+    setCsvPreview(null);
+    if (fileInputRef.current) {
+      fileInputRef.current.value = "";
+    }
+  };
+
+  const loadCsvFile = async (file: File) => {
+    setBulkNotice(null);
+    setBulkError(null);
+    setShowBulk(true);
+
+    const lowerName = file.name.toLowerCase();
+    if (!lowerName.endsWith(".csv") && !lowerName.endsWith(".txt") && file.type && !file.type.includes("csv") && !file.type.includes("text")) {
+      setBulkError("Please select a valid .csv or .txt file.");
+      return;
+    }
+
+    if (file.size > 5 * 1024 * 1024) {
+      setBulkError("CSV file is too large (maximum 5 MB).");
+      return;
+    }
+
+    try {
+      const text = await file.text();
+      const parsed = parseNamesFromCsv(text);
+      if (parsed.items.length === 0) {
+        clearCsvSelection();
+        setBulkError("No valid names found in that CSV file.");
+        return;
+      }
+      setCsvFileName(file.name);
+      setCsvPreview({
+        items: parsed.items,
+        detectedColumns: parsed.detectedColumns,
+      });
+    } catch {
+      clearCsvSelection();
+      setBulkError("Could not read the selected CSV file.");
+    }
+  };
+
+  const handleCsvInputChange = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    await loadCsvFile(file);
+  };
+
+  const handleCsvDrop = async (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setIsDraggingCsv(false);
+    const file = e.dataTransfer.files?.[0];
+    if (!file) return;
+    await loadCsvFile(file);
   };
 
   const handleBulkImport = async (e: FormEvent) => {
     e.preventDefault();
     setBulkNotice(null);
     setBulkError(null);
+    setBulkProgress(null);
 
-    const tokens = bulkText
-      .split(/[\n,;|\t]+/)
-      .map((part) => part.replace(/[^a-zA-Z\s'-]/g, " ").trim())
-      .map((part) => part.split(/\s+/)[0] || "")
-      .filter((tok) => tok.length >= 2 && tok.length <= 24);
-
-    const uniqueRaw = Array.from(
-      new Map(tokens.map((t) => [t.toLowerCase(), t.charAt(0).toUpperCase() + t.slice(1).toLowerCase()])).values()
-    );
-
-    if (uniqueRaw.length === 0) {
-      setBulkError("No valid English names found in pasted text.");
+    if (!isSignedIn) {
+      setBulkError("Sign in with Google to import names to the global database.");
       return;
     }
 
-    if (!autoDetect) {
-      const entries = uniqueRaw.map((nm) =>
-        inferNameTraits(nm, bulkGender, bulkOrigin)
+    // Prefer uploaded CSV preview if present; otherwise parse pasted text
+    let sourceItems: ParsedCsvName[] = [];
+    if (csvPreview && csvPreview.items.length > 0) {
+      sourceItems = csvPreview.items;
+    } else {
+      const tokens = bulkText
+        .split(/[\n,;|\t]+/)
+        .map((part) => part.replace(/[^a-zA-Z\s'-]/g, " ").trim())
+        .map((part) => part.split(/\s+/)[0] || "")
+        .filter((tok) => tok.length >= 2 && tok.length <= 24);
+
+      sourceItems = Array.from(
+        new Map(
+          tokens.map((t) => [
+            t.toLowerCase(),
+            { name: t.charAt(0).toUpperCase() + t.slice(1).toLowerCase() },
+          ])
+        ).values()
       );
-      const added = onBulkAddNames(entries);
-      setBulkNotice(
-        added > 0
-          ? `Added ${added} new name${added === 1 ? "" : "s"} to NEXORA.`
-          : "All pasted names are already saved in NEXORA."
-      );
-      if (added > 0) setBulkText("");
+    }
+
+    if (sourceItems.length === 0) {
+      setBulkError("Upload a CSV file or paste valid names first.");
       return;
     }
 
     setIsClassifying(true);
     try {
-      const classified = await classifyNamesWithAI(uniqueRaw);
-      const entries = classified.map((item) =>
-        inferNameTraits(item.name, item.gender, item.origin)
-      );
-      const added = onBulkAddNames(entries);
+      const readyEntries: NameEntry[] = [];
+      const needAiNames: string[] = [];
+      const banglaMap = new Map<string, string>();
+
+      for (const item of sourceItems) {
+        if (item.bangla) {
+          banglaMap.set(item.name.toLowerCase(), item.bangla);
+        }
+        if (item.gender && item.origin) {
+          const entry = inferNameTraits(item.name, item.gender, item.origin);
+          if (item.bangla) entry.bangla = item.bangla;
+          readyEntries.push(entry);
+        } else if (!autoDetect) {
+          const entry = inferNameTraits(
+            item.name,
+            item.gender ?? bulkGender,
+            item.origin ?? bulkOrigin
+          );
+          if (item.bangla) entry.bangla = item.bangla;
+          readyEntries.push(entry);
+        } else {
+          needAiNames.push(item.name);
+        }
+      }
+
+      if (needAiNames.length > 0) {
+        setBulkProgress(`Auto-detecting ${needAiNames.length} name${needAiNames.length === 1 ? "" : "s"}...`);
+        const classified = await classifyNamesWithAI(needAiNames);
+        for (const item of classified) {
+          const entry = inferNameTraits(item.name, item.gender, item.origin);
+          const bn = banglaMap.get(item.name.toLowerCase());
+          if (bn) entry.bangla = bn;
+          readyEntries.push(entry);
+        }
+      }
+
+      const added = await saveEntriesInChunks(readyEntries);
+      const fromCsvLabel = csvFileName ? ` from ${csvFileName}` : "";
       setBulkNotice(
         added > 0
-          ? `Auto-detected gender & origin and added ${added} new name${added === 1 ? "" : "s"}!`
-          : "All pasted names are already saved — gender & origin checked."
+          ? `Added ${added} new name${added === 1 ? "" : "s"}${fromCsvLabel} globally!`
+          : `All names${fromCsvLabel} are already saved in the global database.`
       );
-      if (added > 0) setBulkText("");
+      if (csvPreview) {
+        clearCsvSelection();
+      } else if (added > 0) {
+        setBulkText("");
+      }
     } catch (err) {
       setBulkError(
-        err instanceof Error
-          ? err.message
-          : "Could not auto-detect names right now."
+        err instanceof Error ? err.message : "Could not import names right now."
       );
     } finally {
       setIsClassifying(false);
+      setBulkProgress(null);
     }
   };
 
   const handleClassifyExistingUnlabeled = async () => {
     if (unlabeledCustomNames.length === 0 || isClassifying) return;
+    if (!isSignedIn) {
+      setShowBulk(true);
+      setBulkError("Sign in with Google to update names in the global database.");
+      return;
+    }
     setBulkNotice(null);
     setBulkError(null);
     setShowBulk(true);
@@ -186,9 +338,9 @@ export function NameDatabaseView({
       const updates = classified.map((item) =>
         inferNameTraits(item.name, item.gender, item.origin)
       );
-      const changed = onUpdateCustomNames(updates);
+      const changed = await onUpdateCustomNames(updates);
       setBulkNotice(
-        `AI auto-detected gender & origin for ${changed} saved imported name${changed === 1 ? "" : "s"}!`
+        `AI auto-detected gender & origin for ${changed} saved imported name${changed === 1 ? "" : "s"} globally!`
       );
     } catch (err) {
       setBulkError(
@@ -285,10 +437,14 @@ export function NameDatabaseView({
           </select>
           <button
             type="submit"
-            disabled={!newName.trim()}
+            disabled={!newName.trim() || isSavingSingle}
             className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-amber-500 px-5 text-sm font-semibold text-slate-950 whitespace-nowrap shrink-0 cursor-pointer transition-colors hover:bg-amber-400 disabled:opacity-45"
           >
-            <Plus className="h-4 w-4" />
+            {isSavingSingle ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <Plus className="h-4 w-4" />
+            )}
             <span>{copy.addNameButton}</span>
           </button>
           <button
@@ -300,10 +456,30 @@ export function NameDatabaseView({
             }}
             className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-4 text-sm font-medium text-slate-700 whitespace-nowrap shrink-0 cursor-pointer transition-colors hover:bg-slate-50"
           >
-            <Upload className="h-4 w-4" />
-            <span>{showBulk ? "Close Bulk Import" : "Bulk Import List"}</span>
+            <FileSpreadsheet className="h-4 w-4 text-amber-600" />
+            <span>{showBulk ? "Close Import" : "CSV / Bulk Import"}</span>
           </button>
         </div>
+
+        {!isSignedIn && (
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-2.5 text-xs text-amber-950">
+            <span>Sign in with Google to add or update names in the shared global database.</span>
+            <button
+              type="button"
+              onClick={onSignIn}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3 py-1.5 font-semibold text-slate-950 cursor-pointer transition-colors hover:bg-amber-400"
+            >
+              <LogIn className="h-3.5 w-3.5" />
+              <span>Sign in</span>
+            </button>
+          </div>
+        )}
+        {singleNotice && (
+          <p className="mt-2.5 text-xs font-medium text-emerald-800">{singleNotice}</p>
+        )}
+        {singleError && (
+          <p className="mt-2.5 text-xs font-medium text-rose-700">{singleError}</p>
+        )}
       </form>
 
       {showBulk && (
@@ -313,7 +489,7 @@ export function NameDatabaseView({
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="text-sm font-semibold text-slate-900">
-              Bulk Import from Forebears or Any List
+              Import from CSV File or Paste a List
             </p>
             <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-700">
               <input
@@ -322,24 +498,104 @@ export function NameDatabaseView({
                 onChange={(e) => setAutoDetect(e.target.checked)}
                 className="h-4 w-4 accent-amber-500"
               />
-              <span>Auto-detect Male / Female & Origin with AI</span>
+              <span>Auto-detect missing Male / Female & Origin with AI</span>
             </label>
           </div>
+
           <p className="mt-1 text-xs leading-relaxed text-slate-600">
-            Paste names copied from{" "}
-            <span className="font-medium text-slate-800">
-              forebears.io/bangladesh/forenames
-            </span>{" "}
-            (one per line, comma-separated, or full rows). With AI Auto-Detect
-            enabled, every name automatically gets the right gender and origin!
+            Upload any <span className="font-medium text-slate-800">.csv</span> file (optional columns:{" "}
+            <span className="font-medium text-slate-800">name, gender, origin, bangla</span>) or paste names directly below.
+            CSV rows that already include gender &amp; origin save immediately without using AI quota.
           </p>
-          <textarea
-            value={bulkText}
-            onChange={(e) => setBulkText(e.target.value)}
-            rows={4}
-            placeholder={"Mohammad\nSharmin\nJannatul\nAbdul\nFatema"}
-            className="mt-3 w-full rounded-xl border border-slate-300 bg-white p-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-amber-500 focus:outline-none focus:ring-2 focus:ring-amber-200"
+
+          {/* CSV Drag & Drop / File Picker */}
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".csv,.txt,text/csv,text/plain"
+            onChange={handleCsvInputChange}
+            className="hidden"
           />
+
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              setIsDraggingCsv(true);
+            }}
+            onDragLeave={() => setIsDraggingCsv(false)}
+            onDrop={handleCsvDrop}
+            onClick={() => fileInputRef.current?.click()}
+            role="button"
+            tabIndex={0}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                fileInputRef.current?.click();
+              }
+            }}
+            className={`mt-3 flex cursor-pointer flex-wrap items-center justify-between gap-3 rounded-xl border-2 border-dashed px-4 py-3.5 transition-colors ${
+              isDraggingCsv
+                ? "border-amber-500 bg-amber-100/70"
+                : csvPreview
+                  ? "border-emerald-300 bg-emerald-50/70"
+                  : "border-amber-300/80 bg-white hover:border-amber-400 hover:bg-amber-50/40"
+            }`}
+          >
+            <div className="flex items-center gap-3">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-amber-100 text-amber-700">
+                <FileSpreadsheet className="h-5 w-5" />
+              </div>
+              {csvPreview ? (
+                <div>
+                  <p className="text-xs font-semibold text-slate-900">
+                    {csvFileName} · {csvPreview.items.length.toLocaleString()} unique name
+                    {csvPreview.items.length === 1 ? "" : "s"} ready
+                  </p>
+                  <p className="text-[11px] text-slate-600">
+                    Detected: {csvPreview.detectedColumns.join(", ")} · Click to replace file
+                  </p>
+                </div>
+              ) : (
+                <div>
+                  <p className="text-xs font-semibold text-slate-900">
+                    Click to upload a .csv file or drag &amp; drop here
+                  </p>
+                  <p className="text-[11px] text-slate-500">
+                    Supports comma, semicolon, or tab separated files up to 5 MB
+                  </p>
+                </div>
+              )}
+            </div>
+
+            {csvPreview ? (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  clearCsvSelection();
+                }}
+                aria-label="Remove CSV file"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-500 cursor-pointer hover:bg-slate-100 hover:text-slate-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            ) : (
+              <span className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-950">
+                Choose CSV
+              </span>
+            )}
+          </div>
+
+          {!csvPreview && (
+            <textarea
+              value={bulkText}
+              onChange={(e) => setBulkText(e.target.value)}
+              rows={3}
+              placeholder={"Or paste names here:\nMohammad\nSharmin\nJannatul\nAbdul\nFatema"}
+              className="mt-3 w-full rounded-xl border border-slate-300 bg-white p-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-amber-500 focus:outline-none focus:ring-2 focus:ring-amber-200"
+            />
+          )}
+
           <div className="mt-3 flex flex-wrap items-center gap-3">
             {!autoDetect && (
               <>
@@ -370,7 +626,7 @@ export function NameDatabaseView({
             )}
             <button
               type="submit"
-              disabled={!bulkText.trim() || isClassifying}
+              disabled={(!bulkText.trim() && !csvPreview) || isClassifying}
               className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-amber-500 px-5 text-sm font-semibold text-slate-950 whitespace-nowrap shrink-0 cursor-pointer transition-colors hover:bg-amber-400 disabled:opacity-45"
             >
               {isClassifying ? (
@@ -379,7 +635,11 @@ export function NameDatabaseView({
                 <Upload className="h-4 w-4" />
               )}
               <span>
-                {isClassifying ? "Detecting & Saving..." : "Import Names"}
+                {isClassifying
+                  ? bulkProgress || "Detecting & Saving..."
+                  : csvPreview
+                    ? `Import ${csvPreview.items.length.toLocaleString()} Names from CSV`
+                    : "Import Names"}
               </span>
             </button>
             {bulkNotice && (

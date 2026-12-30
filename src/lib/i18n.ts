@@ -70,7 +70,7 @@ export interface UIStrings {
 
 export const UI_COPY: Record<Language, UIStrings> = {
   bangla: {
-    heroTagline: "Instant Local Database · 5-Minute Challenge",
+    heroTagline: "Global Shared Database · 5-Minute Challenge",
     heroTitle: "Can NEXORA guess your name in 5 minutes?",
     heroSubtitle:
       "Think of a Bangladeshi name in English spelling. Zero API delay — NEXORA asks smart questions in Bangla and narrows it down instantly.",
@@ -110,7 +110,7 @@ export const UI_COPY: Record<Language, UIStrings> = {
     revealPromptLabel: "What was the secret name? Enter it in English:",
     revealPlaceholder: "e.g., Tanvir, Anika...",
     revealButton: "Save & Reveal",
-    learnedConfirmation: "Got it! NEXORA added this name to your local database.",
+    learnedConfirmation: "Got it! NEXORA saved this name to the global database.",
     playAgain: "Play Again",
     statsPlayed: "Played",
     statsGuessed: "NEXORA wins",
@@ -119,7 +119,7 @@ export const UI_COPY: Record<Language, UIStrings> = {
     clearLabel: "Clear",
     soundOn: "Sound On",
     soundOff: "Sound Off",
-    noHistoryNote: "Scores and newly learned names are saved locally in your browser.",
+    noHistoryNote: "Sign in with Google to sync your score history and share new names globally.",
     outcomeNexora: "NEXORA won",
     outcomeUser: "You won",
     outcomeTimeout: "Time up",
@@ -138,7 +138,7 @@ export const UI_COPY: Record<Language, UIStrings> = {
     ofLabel: "of",
   },
   banglish: {
-    heroTagline: "Instant Local Database · 5 Minute Challenge",
+    heroTagline: "Global Shared Database · 5 Minute Challenge",
     heroTitle: "NEXORA ki tomar nam guess korte parbe?",
     heroSubtitle:
       "Mone mone ekta Bangladeshi nam vabo. Kono API deri nei — NEXORA Bangla borno o dhoni miliye 5 minute e namta ber korar chesta korbe.",
@@ -187,7 +187,7 @@ export const UI_COPY: Record<Language, UIStrings> = {
     clearLabel: "Clear",
     soundOn: "Sound On",
     soundOff: "Sound Off",
-    noHistoryNote: "Record ar notun shekha nam ei browser e save thake.",
+    noHistoryNote: "Google diye sign in korle tomar score o notun nam global database e save thakbe.",
     outcomeNexora: "NEXORA jiteche",
     outcomeUser: "Tumi jitecho",
     outcomeTimeout: "Somoy shes",
@@ -206,7 +206,7 @@ export const UI_COPY: Record<Language, UIStrings> = {
     ofLabel: "er moddhe",
   },
   english: {
-    heroTagline: "Instant Local Database · 5-Minute Challenge",
+    heroTagline: "Global Shared Database · 5-Minute Challenge",
     heroTitle: "Can NEXORA guess your name in 5 minutes?",
     heroSubtitle:
       "Think of a Bangladeshi name. Zero API lag — NEXORA uses Bangla letter and sound patterns to guess it instantaneously.",
@@ -246,7 +246,7 @@ export const UI_COPY: Record<Language, UIStrings> = {
     revealPromptLabel: "What was the secret name? Teach it to NEXORA:",
     revealPlaceholder: "e.g., তানভীর, Tanvir...",
     revealButton: "Save & Reveal",
-    learnedConfirmation: "Got it! NEXORA added this name to your local database.",
+    learnedConfirmation: "Got it! NEXORA saved this name to the global database.",
     playAgain: "Play Again",
     statsPlayed: "Played",
     statsGuessed: "NEXORA wins",
@@ -255,7 +255,7 @@ export const UI_COPY: Record<Language, UIStrings> = {
     clearLabel: "Clear",
     soundOn: "Sound On",
     soundOff: "Sound Off",
-    noHistoryNote: "Scores and newly learned names are saved locally in your browser.",
+    noHistoryNote: "Sign in with Google to sync your score history and share new names globally.",
     outcomeNexora: "NEXORA won",
     outcomeUser: "You won",
     outcomeTimeout: "Time up",
