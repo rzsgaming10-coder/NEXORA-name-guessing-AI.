@@ -1,0 +1,204 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Default-deny global safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Shared security primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    // Pillar 2: Standalone validation blueprints (matching firebase-blueprint.json)
+    function isValidCustomName(data) {
+      return data.keys().hasAll([
+          'nameKey',
+          'name',
+          'bangla',
+          'gender',
+          'origin',
+          'pop',
+          'era',
+          'themes',
+          'nick',
+          'formal',
+          'visibility',
+          'createdByUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'nameKey',
+          'name',
+          'bangla',
+          'gender',
+          'origin',
+          'pop',
+          'era',
+          'themes',
+          'nick',
+          'formal',
+          'visibility',
+          'createdByUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.nameKey is string && data.nameKey.size() >= 2 && data.nameKey.size() <= 80 && data.nameKey.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 50
+        && data.bangla is string && data.bangla.size() >= 1 && data.bangla.size() <= 60
+        && data.gender in ['m', 'f', 'u']
+        && data.origin in ['muslim', 'hindu', 'bangla', 'modern', 'indigenous']
+        && data.pop is int && data.pop >= 1 && data.pop <= 3
+        && data.era in ['c', 'm', 'b']
+        && data.themes is string && data.themes.size() >= 1 && data.themes.size() <= 12
+        && data.nick is bool
+        && data.formal is bool
+        && data.visibility == 'global'
+        && data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'photoUrl', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 && data.uid.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 120))
+        && (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 500))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidGameRecord(data) {
+      return data.keys().hasAll(['clientId', 'userId', 'language', 'outcome', 'questionsAsked', 'elapsedSeconds', 'playedAt'])
+        && data.keys().hasOnly(['clientId', 'userId', 'language', 'outcome', 'actualName', 'questionsAsked', 'elapsedSeconds', 'playedAt'])
+        && data.clientId is string && data.clientId.size() >= 1 && data.clientId.size() <= 80 && data.clientId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 && data.userId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.language in ['bangla', 'banglish', 'english']
+        && data.outcome in ['nexora_won', 'user_won', 'time_up']
+        && (!('actualName' in data) || (data.actualName is string && data.actualName.size() <= 60))
+        && data.questionsAsked is int && data.questionsAsked >= 0 && data.questionsAsked <= 200
+        && data.elapsedSeconds is int && data.elapsedSeconds >= 0 && data.elapsedSeconds <= 3600
+        && data.playedAt is timestamp;
+    }
+
+    // Global shared custom names (readable by players on both AI Studio and Vercel)
+    match /customNames/{nameKey} {
+      allow get: if isValidId(nameKey) && existing().visibility == 'global';
+      allow list: if existing().visibility == 'global';
+
+      allow create: if isVerifiedUser()
+        && isValidId(nameKey)
+        && isValidCustomName(incoming())
+        && incoming().nameKey == nameKey
+        && incoming().createdByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      // Tiered action-based update: only gender/origin classification and updatedAt may change
+      allow update: if isVerifiedUser()
+        && isValidId(nameKey)
+        && isValidCustomName(incoming())
+        && incoming().nameKey == existing().nameKey
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['gender', 'origin', 'updatedAt']);
+
+      allow delete: if isVerifiedUser()
+        && isValidId(nameKey)
+        && existing().createdByUid == request.auth.uid;
+    }
+
+    // Private PII-isolated player profiles (strictly owner-only)
+    match /users/{uid} {
+      allow get: if isOwner(uid) && isValidId(uid);
+      allow list: if false;
+
+      allow create: if isVerifiedUser()
+        && isOwner(uid)
+        && isValidId(uid)
+        && isValidUserProfile(incoming())
+        && incoming().uid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isOwner(uid)
+        && isValidId(uid)
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'photoUrl', 'updatedAt']);
+
+      allow delete: if isOwner(uid) && isValidId(uid);
+
+      // Private game history subcollection (Master Gate checks parent user doc exists)
+      match /gameHistory/{recordId} {
+        allow get: if isOwner(uid)
+          && isValidId(uid)
+          && isValidId(recordId)
+          && exists(/databases/$(database)/documents/users/$(uid));
+
+        allow list: if isOwner(uid)
+          && existing().userId == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isOwner(uid)
+          && isValidId(uid)
+          && isValidId(recordId)
+          && isValidGameRecord(incoming())
+          && incoming().clientId == recordId
+          && incoming().userId == request.auth.uid
+          && incoming().playedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(uid));
+
+        // Terminal state locking: only actualName reveal may be updated after creation
+        allow update: if isVerifiedUser()
+          && isOwner(uid)
+          && isValidId(uid)
+          && isValidId(recordId)
+          && isValidGameRecord(incoming())
+          && incoming().userId == existing().userId
+          && incoming().clientId == existing().clientId
+          && incoming().playedAt == existing().playedAt
+          && incoming().outcome == existing().outcome
+          && incoming().language == existing().language
+          && incoming().questionsAsked == existing().questionsAsked
+          && incoming().elapsedSeconds == existing().elapsedSeconds
+          && incoming().diff(existing()).affectedKeys().hasOnly(['actualName'])
+          && exists(/databases/$(database)/documents/users/$(uid));
+
+        allow delete: if isOwner(uid)
+          && isValidId(uid)
+          && isValidId(recordId)
+          && existing().userId == request.auth.uid;
+      }
+    }
+  }
+}

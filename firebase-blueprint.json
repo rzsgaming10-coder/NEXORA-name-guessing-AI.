@@ -1,0 +1,213 @@
+{
+  "entities": {
+    "CustomName": {
+      "title": "CustomName",
+      "description": "A globally shared Bangladeshi or South Asian name contributed by a verified player.",
+      "type": "object",
+      "properties": {
+        "nameKey": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Deterministic ASCII-safe key identifying the normalized spelling and gender."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 50,
+          "description": "Display spelling of the name."
+        },
+        "bangla": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60,
+          "description": "Bangla script or display transliteration of the name."
+        },
+        "gender": {
+          "type": "string",
+          "enum": ["m", "f", "u"],
+          "description": "Typical gender category."
+        },
+        "origin": {
+          "type": "string",
+          "enum": ["muslim", "hindu", "bangla", "modern", "indigenous"],
+          "description": "Primary linguistic or cultural origin."
+        },
+        "pop": {
+          "type": "integer",
+          "description": "Popularity weight from 1 (uncommon) to 3 (very common)."
+        },
+        "era": {
+          "type": "string",
+          "enum": ["c", "m", "b"],
+          "description": "Era tag: classic, modern, or both."
+        },
+        "themes": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 12,
+          "description": "Compact theme code."
+        },
+        "nick": {
+          "type": "boolean",
+          "description": "Whether the name is typically a short nickname."
+        },
+        "formal": {
+          "type": "boolean",
+          "description": "Whether the name is typically a formal name."
+        },
+        "visibility": {
+          "type": "string",
+          "enum": ["global"],
+          "description": "Shared visibility marker enabling global gameplay queries."
+        },
+        "createdByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Firebase Auth UID of the user who contributed the name."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the name was first added."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the name metadata was last updated."
+        }
+      },
+      "required": [
+        "nameKey",
+        "name",
+        "bangla",
+        "gender",
+        "origin",
+        "pop",
+        "era",
+        "themes",
+        "nick",
+        "formal",
+        "visibility",
+        "createdByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private authenticated player profile isolated strictly to the owning user.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID."
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 200,
+          "description": "User email address (PII)."
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Optional display name."
+        },
+        "photoUrl": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional Google avatar URL."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile was last updated."
+        }
+      },
+      "required": ["uid", "email", "createdAt", "updatedAt"]
+    },
+    "GameRecord": {
+      "title": "GameRecord",
+      "description": "Completed NEXORA game round owned privately by a single player.",
+      "type": "object",
+      "properties": {
+        "clientId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Deterministic record identifier."
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owning player."
+        },
+        "language": {
+          "type": "string",
+          "enum": ["bangla", "banglish", "english"],
+          "description": "Language used during the game."
+        },
+        "outcome": {
+          "type": "string",
+          "enum": ["nexora_won", "user_won", "time_up"],
+          "description": "Final game outcome."
+        },
+        "actualName": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Optional revealed or guessed name."
+        },
+        "questionsAsked": {
+          "type": "integer",
+          "description": "Number of questions asked in the round."
+        },
+        "elapsedSeconds": {
+          "type": "integer",
+          "description": "Duration of the round in seconds."
+        },
+        "playedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the round finished."
+        }
+      },
+      "required": [
+        "clientId",
+        "userId",
+        "language",
+        "outcome",
+        "questionsAsked",
+        "elapsedSeconds",
+        "playedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/customNames/{nameKey}": {
+      "schema": { "$ref": "#/entities/CustomName" },
+      "description": "Globally shared custom names synced in real time across AI Studio and Vercel."
+    },
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private player profile documents containing PII (strictly owner-only)."
+    },
+    "/users/{uid}/gameHistory/{recordId}": {
+      "schema": { "$ref": "#/entities/GameRecord" },
+      "description": "Private game history subcollection scoped strictly to each authenticated player."
+    }
+  }
+}

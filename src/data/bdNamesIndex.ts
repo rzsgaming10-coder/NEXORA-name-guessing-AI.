@@ -3,6 +3,7 @@ import { BD_NAMES_FEMALE_MUSLIM } from "./bdNamesFemaleMuslim";
 import { BD_NAMES_HINDU_OTHER } from "./bdNamesHinduOther";
 import { BD_NAMES_EXPANDED } from "./bdNamesExpanded";
 import { BD_NAMES_FOREBEARS } from "./bdNamesForebears";
+import { BD_NAMES_MIGRATED } from "./bdNamesMigrated";
 
 export interface NameEntry {
   name: string;
@@ -50,6 +51,7 @@ function buildBuiltInDatabase(): NameEntry[] {
     ...BD_NAMES_HINDU_OTHER,
     ...BD_NAMES_EXPANDED,
     ...BD_NAMES_FOREBEARS,
+    ...BD_NAMES_MIGRATED,
   ];
   for (const raw of all) {
     const entry = expandEntry(raw);

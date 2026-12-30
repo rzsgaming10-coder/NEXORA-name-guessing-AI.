@@ -13,10 +13,21 @@ import {
 } from "./data/bdNamesIndex";
 import {
   auth,
-  authFetch,
   logOut,
   signInWithGoogle,
 } from "./lib/firebase";
+import {
+  clearUserGameHistory,
+  fetchGlobalCustomNames,
+  fetchUserGameHistory,
+  makeNameKey,
+  saveGlobalCustomName,
+  saveGlobalCustomNamesBulk,
+  saveUserGameHistoryRecord,
+  syncUserProfile,
+  updateGlobalCustomNamesMeta,
+  updateUserGameHistoryName,
+} from "./lib/firestoreDb";
 import {
   applyChoiceAnswer,
   applyDynamicLetterAnswer,
@@ -97,18 +108,26 @@ export default function App() {
 
   const copy = UI_COPY[language];
 
+  const mergeWithBuiltIn = useCallback((customRows: NameEntry[]): NameEntry[] => {
+    const seen = new Set<string>();
+    const merged: NameEntry[] = [];
+    for (const item of [...customRows, ...BUILT_IN_BD_NAMES]) {
+      const k = makeNameKey(item.name, item.gender) ?? `${item.name.toLowerCase()}_${item.gender}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      merged.push(item);
+    }
+    return merged;
+  }, []);
+
   const refreshGlobalNames = useCallback(async () => {
     try {
-      const res = await fetch("/api/names");
-      if (!res.ok) return;
-      const data = await res.json().catch(() => ({}));
-      if (Array.isArray(data?.names) && data.names.length > 0) {
-        setAllNames(data.names as NameEntry[]);
-      }
+      const customRows = await fetchGlobalCustomNames();
+      setAllNames(mergeWithBuiltIn(customRows));
     } catch {
-      // Keep current list in memory if offline
+      // Keep current list in memory if offline or blocked
     }
-  }, []);
+  }, [mergeWithBuiltIn]);
 
   useEffect(() => {
     void refreshGlobalNames();
@@ -131,14 +150,9 @@ export default function App() {
       });
 
       try {
-        await authFetch("/api/users/sync", { method: "POST" });
-        const histRes = await authFetch("/api/history");
-        if (histRes.ok) {
-          const histData = await histRes.json().catch(() => ({}));
-          if (Array.isArray(histData?.records)) {
-            setGameRecords(histData.records as GameRecord[]);
-          }
-        }
+        await syncUserProfile(user);
+        const records = await fetchUserGameHistory(user.uid);
+        setGameRecords(records);
       } catch (err) {
         console.error("Account sync error:", err);
       }
@@ -226,10 +240,9 @@ export default function App() {
       };
       if (authUser) {
         setGameRecords((prev) => [record, ...prev].slice(0, 100));
-        void authFetch("/api/history", {
-          method: "POST",
-          body: JSON.stringify(record),
-        }).catch((err) => console.error("Failed to sync record:", err));
+        void saveUserGameHistoryRecord(authUser.uid, record).catch((err) =>
+          console.error("Failed to sync record:", err)
+        );
       } else {
         setGameRecords(saveGameRecord(record));
       }
@@ -496,10 +509,7 @@ export default function App() {
             engineState.inferredOrigin
           );
           setAllNames((prev) => [entry, ...prev]);
-          void authFetch("/api/names", {
-            method: "POST",
-            body: JSON.stringify(entry),
-          })
+          void saveGlobalCustomName(entry, authUser.uid)
             .then(() => refreshGlobalNames())
             .catch((err) => console.error("Failed to save discovered name:", err));
         }
@@ -599,10 +609,7 @@ export default function App() {
           );
           return exists ? prev : [entry, ...prev];
         });
-        void authFetch("/api/names", {
-          method: "POST",
-          body: JSON.stringify(entry),
-        })
+        void saveGlobalCustomName(entry, authUser.uid)
           .then(() => refreshGlobalNames())
           .catch((err) => console.error("Failed to save revealed name:", err));
       }
@@ -612,10 +619,11 @@ export default function App() {
         const latest = prev[0];
         const updated = [{ ...latest, actualName: entry.name }, ...prev.slice(1)];
         if (authUser) {
-          void authFetch(`/api/history/${encodeURIComponent(latest.id)}`, {
-            method: "PATCH",
-            body: JSON.stringify({ actualName: entry.name }),
-          }).catch((err) => console.error("Failed to update record:", err));
+          void updateUserGameHistoryName(
+            authUser.uid,
+            latest.id,
+            entry.name
+          ).catch((err) => console.error("Failed to update record:", err));
         } else {
           try {
             localStorage.setItem(
@@ -655,10 +663,7 @@ export default function App() {
           );
           return exists ? prev : [entry, ...prev];
         });
-        void authFetch("/api/names", {
-          method: "POST",
-          body: JSON.stringify(entry),
-        })
+        void saveGlobalCustomName(entry, authUser.uid)
           .then(() => refreshGlobalNames())
           .catch((err) => console.error("Failed to teach name:", err));
       }
@@ -679,62 +684,56 @@ export default function App() {
 
   const handleAddCustomName = useCallback(
     async (entry: NameEntry): Promise<boolean> => {
-      const res = await authFetch("/api/names", {
-        method: "POST",
-        body: JSON.stringify(entry),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data?.error || "Could not save name right now.");
+      if (!authUser) {
+        throw new Error("Sign in with Google to add names globally.");
       }
-      const inserted = Number(data?.inserted || 0) > 0;
+      const inserted = await saveGlobalCustomName(entry, authUser.uid);
       if (inserted) {
         soundEngine.tap();
         await refreshGlobalNames();
       }
       return inserted;
     },
-    [refreshGlobalNames]
+    [authUser, refreshGlobalNames]
   );
 
   const handleBulkAddCustomNames = useCallback(
     async (entries: NameEntry[]): Promise<number> => {
-      const res = await authFetch("/api/names/bulk", {
-        method: "POST",
-        body: JSON.stringify({ entries }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data?.error || "Could not import names right now.");
+      if (!authUser) {
+        throw new Error("Sign in with Google to import names globally.");
       }
-      const added = Number(data?.inserted || 0);
+      const knownKeys = new Set<string>();
+      for (const n of allNames) {
+        const k = makeNameKey(n.name, n.gender);
+        if (k) knownKeys.add(k);
+      }
+      const added = await saveGlobalCustomNamesBulk(
+        entries,
+        authUser.uid,
+        knownKeys
+      );
       if (added > 0) {
         soundEngine.victory();
         await refreshGlobalNames();
       }
       return added;
     },
-    [refreshGlobalNames]
+    [authUser, allNames, refreshGlobalNames]
   );
 
   const handleUpdateCustomNames = useCallback(
     async (entries: NameEntry[]): Promise<number> => {
-      const res = await authFetch("/api/names/bulk", {
-        method: "PATCH",
-        body: JSON.stringify({ entries }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data?.error || "Could not update names right now.");
+      if (!authUser) {
+        throw new Error("Sign in with Google to update names globally.");
       }
-      const changed = Number(data?.updated || 0);
+      const changed = await updateGlobalCustomNamesMeta(entries);
       if (changed > 0) {
         soundEngine.victory();
         await refreshGlobalNames();
       }
       return changed;
     },
-    [refreshGlobalNames]
+    [authUser, refreshGlobalNames]
   );
 
   const handleSelectRules = () => {
@@ -752,7 +751,7 @@ export default function App() {
   const handleClearHistory = () => {
     if (authUser) {
       setGameRecords([]);
-      void authFetch("/api/history", { method: "DELETE" }).catch((err) =>
+      void clearUserGameHistory(authUser.uid).catch((err) =>
         console.error("Failed to clear history:", err)
       );
     } else {

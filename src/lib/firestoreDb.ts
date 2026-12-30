@@ -1,0 +1,436 @@
+import type { User } from "firebase/auth";
+import {
+  collection,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+  type Timestamp,
+} from "firebase/firestore";
+import type { NameEntry } from "../data/bdNamesIndex";
+import type { GameRecord, Language } from "../types/game";
+import { db, handleFirestoreError, OperationType } from "./firebase";
+
+const VALID_GENDERS = new Set(["m", "f", "u"]);
+const VALID_ORIGINS = new Set([
+  "muslim",
+  "hindu",
+  "bangla",
+  "modern",
+  "indigenous",
+]);
+const VALID_ERAS = new Set(["c", "m", "b"]);
+const VALID_LANGUAGES = new Set(["bangla", "banglish", "english"]);
+const VALID_OUTCOMES = new Set(["nexora_won", "user_won", "time_up"]);
+
+function isBanglaText(text: string): boolean {
+  return /[\u0980-\u09FF]/.test(text);
+}
+
+function toAsciiHex(text: string): string {
+  const bytes = new TextEncoder().encode(text.toLowerCase().replace(/\s+/g, ""));
+  let hex = "";
+  for (const b of bytes) {
+    hex += b.toString(16).padStart(2, "0");
+  }
+  return hex.slice(0, 60);
+}
+
+export function makeNameKey(
+  rawName: string,
+  gender: "m" | "f" | "u"
+): string | null {
+  const trimmed = rawName.trim();
+  if (trimmed.length < 2) return null;
+  if (isBanglaText(trimmed)) {
+    const hex = toAsciiHex(trimmed);
+    if (!hex) return null;
+    return `bn_${hex}_${gender}`.slice(0, 80);
+  }
+  const clean = trimmed.toLowerCase().replace(/[^a-z]/g, "");
+  if (clean.length < 2 || clean.length > 24) return null;
+  return `${clean}_${gender}`;
+}
+
+export function makeSafeRecordId(rawId: string): string {
+  const clean = rawId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 80);
+  return clean || `rec_${Date.now()}`;
+}
+
+function sanitizeNamePayload(
+  entry: NameEntry,
+  uid: string
+): {
+  nameKey: string;
+  name: string;
+  bangla: string;
+  gender: "m" | "f" | "u";
+  origin: NameEntry["origin"];
+  pop: 1 | 2 | 3;
+  era: "c" | "m" | "b";
+  themes: string;
+  nick: boolean;
+  formal: boolean;
+  visibility: "global";
+  createdByUid: string;
+} | null {
+  const trimmed = entry.name.trim().slice(0, 50);
+  if (trimmed.length < 2) return null;
+  const gender: "m" | "f" | "u" = VALID_GENDERS.has(entry.gender)
+    ? entry.gender
+    : "u";
+  const nameKey = makeNameKey(trimmed, gender);
+  if (!nameKey) return null;
+
+  const formatted = isBanglaText(trimmed)
+    ? trimmed
+    : trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
+  const origin: NameEntry["origin"] = VALID_ORIGINS.has(entry.origin)
+    ? entry.origin
+    : "bangla";
+  const bangla =
+    typeof entry.bangla === "string" && entry.bangla.trim().length > 0
+      ? entry.bangla.trim().slice(0, 60)
+      : formatted;
+  const pop: 1 | 2 | 3 =
+    entry.pop === 1 || entry.pop === 2 || entry.pop === 3 ? entry.pop : 2;
+  const era: "c" | "m" | "b" = VALID_ERAS.has(entry.era) ? entry.era : "b";
+  const themes =
+    typeof entry.themes === "string" && entry.themes.trim().length > 0
+      ? entry.themes.trim().slice(0, 12)
+      : "P";
+
+  return {
+    nameKey,
+    name: formatted,
+    bangla,
+    gender,
+    origin,
+    pop,
+    era,
+    themes,
+    nick: Boolean(entry.nick),
+    formal: Boolean(entry.formal),
+    visibility: "global",
+    createdByUid: uid.slice(0, 128),
+  };
+}
+
+export async function syncUserProfile(user: User): Promise<void> {
+  const path = `users/${user.uid}`;
+  const ref = doc(db, "users", user.uid);
+  try {
+    const snap = await getDoc(ref);
+    const email = (user.email || "").trim().slice(0, 200);
+    if (!email) return;
+
+    const displayName = user.displayName?.trim().slice(0, 120);
+    const photoUrl = user.photoURL?.trim().slice(0, 500);
+
+    if (!snap.exists()) {
+      const payload: Record<string, unknown> = {
+        uid: user.uid,
+        email,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (displayName) payload.displayName = displayName;
+      if (photoUrl) payload.photoUrl = photoUrl;
+      await setDoc(ref, payload);
+    } else {
+      const updatePayload: Record<string, unknown> = {
+        email,
+        updatedAt: serverTimestamp(),
+      };
+      if (displayName) updatePayload.displayName = displayName;
+      if (photoUrl) updatePayload.photoUrl = photoUrl;
+      await updateDoc(ref, updatePayload);
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function fetchGlobalCustomNames(): Promise<NameEntry[]> {
+  const path = "customNames";
+  try {
+    const q = query(
+      collection(db, path),
+      where("visibility", "==", "global"),
+      limit(5000)
+    );
+    const snap = await getDocs(q);
+    const items: NameEntry[] = [];
+    for (const d of snap.docs) {
+      const data = d.data();
+      if (typeof data.name !== "string" || data.name.trim().length < 2) continue;
+      items.push({
+        name: data.name,
+        bangla: typeof data.bangla === "string" ? data.bangla : data.name,
+        gender: VALID_GENDERS.has(data.gender) ? data.gender : "u",
+        origin: VALID_ORIGINS.has(data.origin) ? data.origin : "bangla",
+        pop: data.pop === 1 || data.pop === 2 || data.pop === 3 ? data.pop : 2,
+        era: VALID_ERAS.has(data.era) ? data.era : "b",
+        themes: typeof data.themes === "string" ? data.themes : "P",
+        nick: Boolean(data.nick),
+        formal: Boolean(data.formal),
+        custom: true,
+      });
+    }
+    return items;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function saveGlobalCustomName(
+  entry: NameEntry,
+  uid: string
+): Promise<boolean> {
+  const clean = sanitizeNamePayload(entry, uid);
+  if (!clean) {
+    throw new Error("Please enter a valid name.");
+  }
+  const path = `customNames/${clean.nameKey}`;
+  const ref = doc(db, "customNames", clean.nameKey);
+  try {
+    const existingSnap = await getDoc(ref);
+    if (existingSnap.exists()) {
+      return false;
+    }
+    await setDoc(ref, {
+      ...clean,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return true;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function saveGlobalCustomNamesBulk(
+  entries: NameEntry[],
+  uid: string,
+  knownKeys: Set<string>
+): Promise<number> {
+  const fresh: ReturnType<typeof sanitizeNamePayload>[] = [];
+  const seen = new Set<string>(knownKeys);
+
+  for (const entry of entries) {
+    const clean = sanitizeNamePayload(entry, uid);
+    if (!clean) continue;
+    if (seen.has(clean.nameKey)) continue;
+    seen.add(clean.nameKey);
+    fresh.push(clean);
+  }
+
+  const validFresh = fresh.filter(
+    (item): item is NonNullable<typeof item> => item !== null
+  );
+  if (validFresh.length === 0) return 0;
+
+  const CHUNK_SIZE = 400; // Stay safely under Firestore's 500-write batch limit
+  let totalSaved = 0;
+
+  for (let i = 0; i < validFresh.length; i += CHUNK_SIZE) {
+    const chunk = validFresh.slice(i, i + CHUNK_SIZE);
+    const batch = writeBatch(db);
+    for (const item of chunk) {
+      const ref = doc(db, "customNames", item.nameKey);
+      batch.set(ref, {
+        ...item,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    try {
+      await batch.commit();
+      totalSaved += chunk.length;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, "customNames");
+    }
+  }
+
+  return totalSaved;
+}
+
+export async function updateGlobalCustomNamesMeta(
+  updates: NameEntry[]
+): Promise<number> {
+  const path = "customNames";
+  try {
+    const existingDocs = await getDocs(
+      query(
+        collection(db, path),
+        where("visibility", "==", "global"),
+        limit(5000)
+      )
+    );
+
+    const byEng = new Map<
+      string,
+      { gender: "m" | "f" | "u"; origin: NameEntry["origin"] }
+    >();
+    for (const u of updates) {
+      const key = u.name.trim().toLowerCase().replace(/[^a-z]/g, "");
+      if (!key) continue;
+      byEng.set(key, {
+        gender: VALID_GENDERS.has(u.gender) ? u.gender : "u",
+        origin: VALID_ORIGINS.has(u.origin) ? u.origin : "bangla",
+      });
+    }
+
+    const toUpdate: Array<{
+      id: string;
+      gender: "m" | "f" | "u";
+      origin: NameEntry["origin"];
+    }> = [];
+
+    for (const d of existingDocs.docs) {
+      const data = d.data();
+      const nameStr = typeof data.name === "string" ? data.name : "";
+      const eng = nameStr.trim().toLowerCase().replace(/[^a-z]/g, "");
+      const upd = byEng.get(eng);
+      if (!upd) continue;
+      if (data.gender === upd.gender && data.origin === upd.origin) continue;
+      toUpdate.push({ id: d.id, gender: upd.gender, origin: upd.origin });
+    }
+
+    const CHUNK_SIZE = 400;
+    for (let i = 0; i < toUpdate.length; i += CHUNK_SIZE) {
+      const batch = writeBatch(db);
+      for (const item of toUpdate.slice(i, i + CHUNK_SIZE)) {
+        batch.update(doc(db, path, item.id), {
+          gender: item.gender,
+          origin: item.origin,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+    }
+
+    return toUpdate.length;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function fetchUserGameHistory(uid: string): Promise<GameRecord[]> {
+  const path = `users/${uid}/gameHistory`;
+  try {
+    const q = query(
+      collection(db, "users", uid, "gameHistory"),
+      where("userId", "==", uid),
+      limit(100)
+    );
+    const snap = await getDocs(q);
+    const items: Array<GameRecord & { _ms: number }> = [];
+
+    for (const d of snap.docs) {
+      const data = d.data();
+      const ts = data.playedAt as Timestamp | undefined;
+      const dateMs =
+        ts && typeof ts.toMillis === "function" ? ts.toMillis() : Date.now();
+      items.push({
+        id: typeof data.clientId === "string" ? data.clientId : d.id,
+        date: new Date(dateMs).toISOString(),
+        language: VALID_LANGUAGES.has(data.language)
+          ? (data.language as Language)
+          : "bangla",
+        outcome: VALID_OUTCOMES.has(data.outcome)
+          ? (data.outcome as GameRecord["outcome"])
+          : "user_won",
+        ...(typeof data.actualName === "string" && data.actualName
+          ? { actualName: data.actualName }
+          : {}),
+        questionsAsked: Number(data.questionsAsked) || 0,
+        elapsedSeconds: Number(data.elapsedSeconds) || 0,
+        _ms: dateMs,
+      });
+    }
+
+    items.sort((a, b) => b._ms - a._ms);
+    return items.map(({ _ms: _ignored, ...rest }) => rest);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function saveUserGameHistoryRecord(
+  uid: string,
+  record: GameRecord
+): Promise<void> {
+  const recordId = makeSafeRecordId(record.id);
+  const path = `users/${uid}/gameHistory/${recordId}`;
+  try {
+    const payload: Record<string, unknown> = {
+      clientId: recordId,
+      userId: uid,
+      language: VALID_LANGUAGES.has(record.language)
+        ? record.language
+        : "bangla",
+      outcome: VALID_OUTCOMES.has(record.outcome) ? record.outcome : "user_won",
+      questionsAsked: Math.max(
+        0,
+        Math.min(200, Math.floor(Number(record.questionsAsked) || 0))
+      ),
+      elapsedSeconds: Math.max(
+        0,
+        Math.min(3600, Math.floor(Number(record.elapsedSeconds) || 0))
+      ),
+      playedAt: serverTimestamp(),
+    };
+    if (record.actualName && record.actualName.trim()) {
+      payload.actualName = record.actualName.trim().slice(0, 60);
+    }
+    await setDoc(doc(db, "users", uid, "gameHistory", recordId), payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateUserGameHistoryName(
+  uid: string,
+  rawId: string,
+  actualName: string
+): Promise<void> {
+  const recordId = makeSafeRecordId(rawId);
+  const cleanName = actualName.trim().slice(0, 60);
+  if (!cleanName) return;
+  const path = `users/${uid}/gameHistory/${recordId}`;
+  try {
+    await updateDoc(doc(db, "users", uid, "gameHistory", recordId), {
+      actualName: cleanName,
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function clearUserGameHistory(uid: string): Promise<void> {
+  const path = `users/${uid}/gameHistory`;
+  try {
+    const snap = await getDocs(
+      query(
+        collection(db, "users", uid, "gameHistory"),
+        where("userId", "==", uid),
+        limit(100)
+      )
+    );
+    if (snap.empty) return;
+    const batch = writeBatch(db);
+    for (const d of snap.docs) {
+      batch.delete(d.ref);
+    }
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
