@@ -108,7 +108,7 @@ service cloud.firestore {
 
     // Global shared custom names (readable by players on both AI Studio and Vercel)
     match /customNames/{nameKey} {
-      allow get: if isValidId(nameKey) && existing().visibility == 'global';
+      allow get: if isValidId(nameKey) && (resource == null || existing().visibility == 'global');
       allow list: if existing().visibility == 'global';
 
       allow create: if isVerifiedUser()

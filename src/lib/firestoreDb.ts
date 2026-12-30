@@ -220,8 +220,25 @@ export async function saveGlobalCustomNamesBulk(
   uid: string,
   knownKeys: Set<string>
 ): Promise<number> {
-  const fresh: ReturnType<typeof sanitizeNamePayload>[] = [];
   const seen = new Set<string>(knownKeys);
+
+  // Refresh latest global keys so concurrent imports from Vercel/AI Studio never collide as updates
+  try {
+    const existingRemote = await getDocs(
+      query(
+        collection(db, "customNames"),
+        where("visibility", "==", "global"),
+        limit(5000)
+      )
+    );
+    for (const d of existingRemote.docs) {
+      seen.add(d.id);
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, "customNames");
+  }
+
+  const fresh: ReturnType<typeof sanitizeNamePayload>[] = [];
 
   for (const entry of entries) {
     const clean = sanitizeNamePayload(entry, uid);
