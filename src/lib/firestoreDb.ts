@@ -2,7 +2,9 @@ import type { User } from "firebase/auth";
 import {
   collection,
   doc,
+  getCountFromServer,
   getDoc,
+  getDocFromServer,
   getDocs,
   limit,
   query,
@@ -157,14 +159,76 @@ export async function syncUserProfile(user: User): Promise<void> {
   }
 }
 
+const CUSTOM_NAMES_CACHE_KEY = "nexora_global_custom_cache_v1";
+const CACHE_TTL_MS = 10 * 60 * 1000;
+
+interface CachedCustomNames {
+  count: number;
+  fetchedAt: number;
+  items: NameEntry[];
+}
+
+function readCustomNamesCache(): CachedCustomNames | null {
+  try {
+    const raw = localStorage.getItem(CUSTOM_NAMES_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as CachedCustomNames;
+    if (
+      typeof parsed?.count === "number" &&
+      typeof parsed?.fetchedAt === "number" &&
+      Array.isArray(parsed?.items)
+    ) {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function writeCustomNamesCache(count: number, items: NameEntry[]): void {
+  try {
+    const payload: CachedCustomNames = {
+      count,
+      fetchedAt: Date.now(),
+      items: items.slice(0, 5000),
+    };
+    localStorage.setItem(CUSTOM_NAMES_CACHE_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore storage quota limits
+  }
+}
+
+export function invalidateCustomNamesCache(): void {
+  try {
+    localStorage.removeItem(CUSTOM_NAMES_CACHE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
 export async function fetchGlobalCustomNames(): Promise<NameEntry[]> {
   const path = "customNames";
   try {
-    const q = query(
+    const baseQuery = query(
       collection(db, path),
-      where("visibility", "==", "global"),
-      limit(5000)
+      where("visibility", "==", "global")
     );
+    const cached = readCustomNamesCache();
+
+    // Check remote count first (cheap aggregation) to skip re-reading thousands of unchanged docs
+    const countSnap = await getCountFromServer(baseQuery);
+    const remoteCount = countSnap.data().count;
+    if (
+      cached &&
+      cached.count === remoteCount &&
+      Date.now() - cached.fetchedAt < CACHE_TTL_MS &&
+      cached.items.length > 0
+    ) {
+      return cached.items;
+    }
+
+    const q = query(baseQuery, limit(5000));
     const snap = await getDocs(q);
     const items: NameEntry[] = [];
     for (const d of snap.docs) {
@@ -183,6 +247,7 @@ export async function fetchGlobalCustomNames(): Promise<NameEntry[]> {
         custom: true,
       });
     }
+    writeCustomNamesCache(remoteCount, items);
     return items;
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
@@ -200,7 +265,7 @@ export async function saveGlobalCustomName(
   const path = `customNames/${clean.nameKey}`;
   const ref = doc(db, "customNames", clean.nameKey);
   try {
-    const existingSnap = await getDoc(ref);
+    const existingSnap = await getDocFromServer(ref);
     if (existingSnap.exists()) {
       return false;
     }
@@ -209,6 +274,7 @@ export async function saveGlobalCustomName(
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
+    invalidateCustomNamesCache();
     return true;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
@@ -221,39 +287,41 @@ export async function saveGlobalCustomNamesBulk(
   knownKeys: Set<string>
 ): Promise<number> {
   const seen = new Set<string>(knownKeys);
-
-  // Refresh latest global keys so concurrent imports from Vercel/AI Studio never collide as updates
-  try {
-    const existingRemote = await getDocs(
-      query(
-        collection(db, "customNames"),
-        where("visibility", "==", "global"),
-        limit(5000)
-      )
-    );
-    for (const d of existingRemote.docs) {
-      seen.add(d.id);
-    }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, "customNames");
-  }
-
-  const fresh: ReturnType<typeof sanitizeNamePayload>[] = [];
+  const candidates: Array<NonNullable<ReturnType<typeof sanitizeNamePayload>>> =
+    [];
 
   for (const entry of entries) {
     const clean = sanitizeNamePayload(entry, uid);
     if (!clean) continue;
     if (seen.has(clean.nameKey)) continue;
     seen.add(clean.nameKey);
-    fresh.push(clean);
+    candidates.push(clean);
   }
 
-  const validFresh = fresh.filter(
-    (item): item is NonNullable<typeof item> => item !== null
-  );
+  if (candidates.length === 0) return 0;
+
+  // Authoritatively check ONLY the candidate document IDs (works past 11,930+ docs with no full scan)
+  const validFresh: typeof candidates = [];
+  const CHECK_CONCURRENCY = 25;
+  for (let i = 0; i < candidates.length; i += CHECK_CONCURRENCY) {
+    const slice = candidates.slice(i, i + CHECK_CONCURRENCY);
+    try {
+      const snaps = await Promise.all(
+        slice.map((item) => getDocFromServer(doc(db, "customNames", item.nameKey)))
+      );
+      for (let j = 0; j < slice.length; j++) {
+        if (!snaps[j].exists()) {
+          validFresh.push(slice[j]);
+        }
+      }
+    } catch (error) {
+      handleFirestoreError(error, OperationType.GET, "customNames");
+    }
+  }
+
   if (validFresh.length === 0) return 0;
 
-  const CHUNK_SIZE = 400; // Stay safely under Firestore's 500-write batch limit
+  const CHUNK_SIZE = 100;
   let totalSaved = 0;
 
   for (let i = 0; i < validFresh.length; i += CHUNK_SIZE) {
@@ -271,10 +339,38 @@ export async function saveGlobalCustomNamesBulk(
       await batch.commit();
       totalSaved += chunk.length;
     } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, "customNames");
+      // If a concurrent write collided on one doc in the chunk, skip existing docs individually
+      let recovered = 0;
+      for (const item of chunk) {
+        const ref = doc(db, "customNames", item.nameKey);
+        try {
+          const check = await getDocFromServer(ref);
+          if (check.exists()) continue;
+          await setDoc(ref, {
+            ...item,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          recovered++;
+        } catch (singleErr) {
+          console.error("Failed saving custom name:", item.nameKey, singleErr);
+          handleFirestoreError(
+            singleErr,
+            OperationType.CREATE,
+            `customNames/${item.nameKey}`
+          );
+        }
+      }
+      if (recovered === 0 && error) {
+        console.warn("Skipped already-existing batch items.");
+      }
+      totalSaved += recovered;
     }
   }
 
+  if (totalSaved > 0) {
+    invalidateCustomNamesCache();
+  }
   return totalSaved;
 }
 
