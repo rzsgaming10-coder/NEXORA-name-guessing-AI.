@@ -115,12 +115,27 @@ export function NameDatabaseView({
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return names.filter((n) => {
+    const matches = names.filter((n) => {
       if (genderFilter !== "all" && n.gender !== genderFilter) return false;
       if (!q) return true;
       return (
         n.name.toLowerCase().includes(q) || n.bangla.toLowerCase().includes(q)
       );
+    });
+    if (!q) return matches;
+    return matches.sort((a, b) => {
+      const an = a.name.toLowerCase();
+      const bn = b.name.toLowerCase();
+      const ab = a.bangla.toLowerCase();
+      const bb = b.bangla.toLowerCase();
+      const score = (eng: string, bang: string) => {
+        if (eng === q || bang === q) return 0;
+        if (eng.startsWith(q) || bang.startsWith(q)) return 1;
+        return 2;
+      };
+      const diff = score(an, ab) - score(bn, bb);
+      if (diff !== 0) return diff;
+      return an.localeCompare(bn);
     });
   }, [names, query, genderFilter]);
 
@@ -696,12 +711,12 @@ export function NameDatabaseView({
 
       {/* Results grid */}
       <p className="mt-4 text-xs text-slate-500 tabular-nums">
-        {copy.showingLabel} {Math.min(filtered.length, 150)} {copy.ofLabel}{" "}
-        {filtered.length}
+        {copy.showingLabel} {Math.min(filtered.length, 200).toLocaleString()} {copy.ofLabel}{" "}
+        {filtered.length.toLocaleString()}
       </p>
 
       <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4">
-        {filtered.slice(0, 150).map((item) => (
+        {filtered.slice(0, 200).map((item) => (
           <div
             key={`${item.name}-${item.gender}`}
             className="rounded-xl border border-slate-200 bg-white px-4 py-3"

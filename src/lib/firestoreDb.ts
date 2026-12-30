@@ -2,17 +2,24 @@ import type { User } from "firebase/auth";
 import {
   collection,
   doc,
+  documentId,
   getCountFromServer,
   getDoc,
   getDocFromServer,
   getDocs,
   limit,
+  orderBy,
   query,
   serverTimestamp,
   setDoc,
+  startAfter,
   updateDoc,
   where,
   writeBatch,
+  type DocumentData,
+  type Query,
+  type QueryDocumentSnapshot,
+  type QuerySnapshot,
   type Timestamp,
 } from "firebase/firestore";
 import type { NameEntry } from "../data/bdNamesIndex";
@@ -159,52 +166,134 @@ export async function syncUserProfile(user: User): Promise<void> {
   }
 }
 
-const CUSTOM_NAMES_CACHE_KEY = "nexora_global_custom_cache_v1";
-const CACHE_TTL_MS = 10 * 60 * 1000;
+const CACHE_DB_NAME = "nexora_names_cache_db";
+const CACHE_STORE = "kv";
+const CACHE_KEY = "global_custom_v2";
+const CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour (always re-fetches immediately if remote count changes)
+
+type CompactCustomTuple = [
+  string, // name
+  string, // bangla ("" means same as name)
+  "m" | "f" | "u",
+  NameEntry["origin"],
+  1 | 2 | 3,
+  "c" | "m" | "b",
+  string, // themes
+  0 | 1, // nick
+  0 | 1, // formal
+];
 
 interface CachedCustomNames {
   count: number;
   fetchedAt: number;
-  items: NameEntry[];
+  tuples: CompactCustomTuple[];
 }
 
-function readCustomNamesCache(): CachedCustomNames | null {
-  try {
-    const raw = localStorage.getItem(CUSTOM_NAMES_CACHE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as CachedCustomNames;
-    if (
-      typeof parsed?.count === "number" &&
-      typeof parsed?.fetchedAt === "number" &&
-      Array.isArray(parsed?.items)
-    ) {
-      return parsed;
+function openCacheDb(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === "undefined") return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(CACHE_DB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const database = req.result;
+        if (!database.objectStoreNames.contains(CACHE_STORE)) {
+          database.createObjectStore(CACHE_STORE);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
     }
-    return null;
-  } catch {
-    return null;
-  }
+  });
 }
 
-function writeCustomNamesCache(count: number, items: NameEntry[]): void {
-  try {
-    const payload: CachedCustomNames = {
-      count,
-      fetchedAt: Date.now(),
-      items: items.slice(0, 5000),
-    };
-    localStorage.setItem(CUSTOM_NAMES_CACHE_KEY, JSON.stringify(payload));
-  } catch {
-    // Ignore storage quota limits
-  }
+async function readCustomNamesCache(): Promise<CachedCustomNames | null> {
+  const database = await openCacheDb();
+  if (!database) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = database.transaction(CACHE_STORE, "readonly");
+      const req = tx.objectStore(CACHE_STORE).get(CACHE_KEY);
+      req.onsuccess = () => {
+        const parsed = req.result as CachedCustomNames | undefined;
+        if (
+          parsed &&
+          typeof parsed.count === "number" &&
+          typeof parsed.fetchedAt === "number" &&
+          Array.isArray(parsed.tuples)
+        ) {
+          resolve(parsed);
+        } else {
+          resolve(null);
+        }
+      };
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function writeCustomNamesCache(
+  count: number,
+  items: NameEntry[]
+): Promise<void> {
+  const database = await openCacheDb();
+  if (!database) return;
+  const tuples: CompactCustomTuple[] = items.map((item) => [
+    item.name,
+    item.bangla === item.name ? "" : item.bangla,
+    item.gender,
+    item.origin,
+    item.pop,
+    item.era,
+    item.themes,
+    item.nick ? 1 : 0,
+    item.formal ? 1 : 0,
+  ]);
+  const payload: CachedCustomNames = {
+    count,
+    fetchedAt: Date.now(),
+    tuples,
+  };
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = database.transaction(CACHE_STORE, "readwrite");
+      tx.objectStore(CACHE_STORE).put(payload, CACHE_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+function expandCachedTuples(tuples: CompactCustomTuple[]): NameEntry[] {
+  return tuples.map((t) => ({
+    name: t[0],
+    bangla: t[1] || t[0],
+    gender: VALID_GENDERS.has(t[2]) ? t[2] : "u",
+    origin: VALID_ORIGINS.has(t[3]) ? t[3] : "bangla",
+    pop: t[4] === 1 || t[4] === 2 || t[4] === 3 ? t[4] : 2,
+    era: VALID_ERAS.has(t[5]) ? t[5] : "b",
+    themes: typeof t[6] === "string" ? t[6] : "P",
+    nick: t[7] === 1,
+    formal: t[8] === 1,
+    custom: true,
+  }));
 }
 
 export function invalidateCustomNamesCache(): void {
-  try {
-    localStorage.removeItem(CUSTOM_NAMES_CACHE_KEY);
-  } catch {
-    // ignore
-  }
+  void openCacheDb().then((database) => {
+    if (!database) return;
+    try {
+      const tx = database.transaction(CACHE_STORE, "readwrite");
+      tx.objectStore(CACHE_STORE).delete(CACHE_KEY);
+    } catch {
+      // ignore
+    }
+  });
 }
 
 export async function fetchGlobalCustomNames(): Promise<NameEntry[]> {
@@ -214,40 +303,63 @@ export async function fetchGlobalCustomNames(): Promise<NameEntry[]> {
       collection(db, path),
       where("visibility", "==", "global")
     );
-    const cached = readCustomNamesCache();
+    const cached = await readCustomNamesCache();
 
-    // Check remote count first (cheap aggregation) to skip re-reading thousands of unchanged docs
+    // Cheap aggregation count check (1 read): reuse full IndexedDB cache when remote count is unchanged
     const countSnap = await getCountFromServer(baseQuery);
     const remoteCount = countSnap.data().count;
     if (
       cached &&
       cached.count === remoteCount &&
-      Date.now() - cached.fetchedAt < CACHE_TTL_MS &&
-      cached.items.length > 0
+      (cached.tuples.length > 0 || remoteCount === 0) &&
+      Date.now() - cached.fetchedAt < CACHE_TTL_MS
     ) {
-      return cached.items;
+      return expandCachedTuples(cached.tuples);
     }
 
-    const q = query(baseQuery, limit(5000));
-    const snap = await getDocs(q);
+    // Paginate through EVERY document in customNames (no 5,000 cap!)
+    const PAGE_SIZE = 2500;
+    const MAX_TOTAL = 50000;
     const items: NameEntry[] = [];
-    for (const d of snap.docs) {
-      const data = d.data();
-      if (typeof data.name !== "string" || data.name.trim().length < 2) continue;
-      items.push({
-        name: data.name,
-        bangla: typeof data.bangla === "string" ? data.bangla : data.name,
-        gender: VALID_GENDERS.has(data.gender) ? data.gender : "u",
-        origin: VALID_ORIGINS.has(data.origin) ? data.origin : "bangla",
-        pop: data.pop === 1 || data.pop === 2 || data.pop === 3 ? data.pop : 2,
-        era: VALID_ERAS.has(data.era) ? data.era : "b",
-        themes: typeof data.themes === "string" ? data.themes : "P",
-        nick: Boolean(data.nick),
-        formal: Boolean(data.formal),
-        custom: true,
-      });
+    let lastDoc: QueryDocumentSnapshot<DocumentData> | null = null;
+
+    while (items.length < MAX_TOTAL) {
+      const pageQuery: Query<DocumentData> = lastDoc
+        ? query(
+            baseQuery,
+            orderBy(documentId()),
+            startAfter(lastDoc),
+            limit(PAGE_SIZE)
+          )
+        : query(baseQuery, orderBy(documentId()), limit(PAGE_SIZE));
+
+      const snap: QuerySnapshot<DocumentData> = await getDocs(pageQuery);
+      if (snap.empty) break;
+
+      for (const d of snap.docs) {
+        const data = d.data();
+        if (typeof data.name !== "string" || data.name.trim().length < 2) {
+          continue;
+        }
+        items.push({
+          name: data.name,
+          bangla: typeof data.bangla === "string" ? data.bangla : data.name,
+          gender: VALID_GENDERS.has(data.gender) ? data.gender : "u",
+          origin: VALID_ORIGINS.has(data.origin) ? data.origin : "bangla",
+          pop: data.pop === 1 || data.pop === 2 || data.pop === 3 ? data.pop : 2,
+          era: VALID_ERAS.has(data.era) ? data.era : "b",
+          themes: typeof data.themes === "string" ? data.themes : "P",
+          nick: Boolean(data.nick),
+          formal: Boolean(data.formal),
+          custom: true,
+        });
+      }
+
+      lastDoc = snap.docs[snap.docs.length - 1];
+      if (snap.docs.length < PAGE_SIZE) break;
     }
-    writeCustomNamesCache(remoteCount, items);
+
+    await writeCustomNamesCache(remoteCount, items);
     return items;
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
@@ -379,25 +491,26 @@ export async function updateGlobalCustomNamesMeta(
 ): Promise<number> {
   const path = "customNames";
   try {
-    const existingDocs = await getDocs(
-      query(
-        collection(db, path),
-        where("visibility", "==", "global"),
-        limit(5000)
-      )
-    );
+    const candidateKeys: Array<{
+      key: string;
+      gender: "m" | "f" | "u";
+      origin: NameEntry["origin"];
+    }> = [];
+    const seenKeys = new Set<string>();
 
-    const byEng = new Map<
-      string,
-      { gender: "m" | "f" | "u"; origin: NameEntry["origin"] }
-    >();
     for (const u of updates) {
-      const key = u.name.trim().toLowerCase().replace(/[^a-z]/g, "");
-      if (!key) continue;
-      byEng.set(key, {
-        gender: VALID_GENDERS.has(u.gender) ? u.gender : "u",
-        origin: VALID_ORIGINS.has(u.origin) ? u.origin : "bangla",
-      });
+      const gender: "m" | "f" | "u" = VALID_GENDERS.has(u.gender)
+        ? u.gender
+        : "u";
+      const origin: NameEntry["origin"] = VALID_ORIGINS.has(u.origin)
+        ? u.origin
+        : "bangla";
+      for (const g of ["u", "m", "f"] as const) {
+        const key = makeNameKey(u.name, g);
+        if (!key || seenKeys.has(key)) continue;
+        seenKeys.add(key);
+        candidateKeys.push({ key, gender, origin });
+      }
     }
 
     const toUpdate: Array<{
@@ -406,17 +519,31 @@ export async function updateGlobalCustomNamesMeta(
       origin: NameEntry["origin"];
     }> = [];
 
-    for (const d of existingDocs.docs) {
-      const data = d.data();
-      const nameStr = typeof data.name === "string" ? data.name : "";
-      const eng = nameStr.trim().toLowerCase().replace(/[^a-z]/g, "");
-      const upd = byEng.get(eng);
-      if (!upd) continue;
-      if (data.gender === upd.gender && data.origin === upd.origin) continue;
-      toUpdate.push({ id: d.id, gender: upd.gender, origin: upd.origin });
+    const CHECK_CONCURRENCY = 25;
+    for (let i = 0; i < candidateKeys.length; i += CHECK_CONCURRENCY) {
+      const slice = candidateKeys.slice(i, i + CHECK_CONCURRENCY);
+      const snaps = await Promise.all(
+        slice.map((item) => getDocFromServer(doc(db, path, item.key)))
+      );
+      for (let j = 0; j < slice.length; j++) {
+        const snap = snaps[j];
+        if (!snap.exists()) continue;
+        const data = snap.data();
+        if (
+          data.gender === slice[j].gender &&
+          data.origin === slice[j].origin
+        ) {
+          continue;
+        }
+        toUpdate.push({
+          id: snap.id,
+          gender: slice[j].gender,
+          origin: slice[j].origin,
+        });
+      }
     }
 
-    const CHUNK_SIZE = 400;
+    const CHUNK_SIZE = 100;
     for (let i = 0; i < toUpdate.length; i += CHUNK_SIZE) {
       const batch = writeBatch(db);
       for (const item of toUpdate.slice(i, i + CHUNK_SIZE)) {
@@ -427,6 +554,10 @@ export async function updateGlobalCustomNamesMeta(
         });
       }
       await batch.commit();
+    }
+
+    if (toUpdate.length > 0) {
+      invalidateCustomNamesCache();
     }
 
     return toUpdate.length;

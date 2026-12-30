@@ -461,7 +461,7 @@ export async function handleFinalGuessRequest(
       : [];
     const uniqueFullDb = Array.from(new Set(rawFullDb.map((n) => n.trim()))).slice(
       0,
-      8000
+      50000
     );
 
     // Pre-compute EVERY exact spelling match across the ENTIRE database
@@ -489,16 +489,25 @@ export async function handleFinalGuessRequest(
     }
 
     const rulesText = describeConstraints(constraints);
+    const promptExactSlice = verifiedExactPool.slice(0, 400);
     const exactSection =
       verifiedExactPool.length > 0
-        ? `\nEXACT SPELLING MATCHES FROM THE ENTIRE DATABASE (${verifiedExactPool.length} names — checked without category limits):\n${verifiedExactPool.join(", ")}\n`
-        : "\nEXACT SPELLING MATCHES FROM DATABASE: 0 names matched every single spelling rule — inspect the full database for close spelling variants (e.g. Shakib/Sakib, Farjana/Farzana, Zayed/Jayed) AND suggest real names outside the database!\n";
+        ? `\nEXACT SPELLING MATCHES FROM THE ENTIRE DATABASE (${verifiedExactPool.length} total matches across ${uniqueFullDb.length} names — checked without category limits):\n${promptExactSlice.join(", ")}${verifiedExactPool.length > promptExactSlice.length ? ` (showing top ${promptExactSlice.length})` : ""}\n`
+        : "\nEXACT SPELLING MATCHES FROM DATABASE: 0 names matched every single spelling rule — inspect close spelling variants (e.g. Shakib/Sakib, Farjana/Farzana, Zayed/Jayed) AND suggest real names outside the database!\n";
 
-    // Pass the entire database name list too so Gemini has complete awareness of every single saved name!
-    const fullDbSection =
-      uniqueFullDb.length > 0
-        ? `\nCOMPLETE DATABASE SNAPSHOT (${uniqueFullDb.length} total names, all categories combined):\n${uniqueFullDb.join(", ")}\n`
-        : "";
+    // Keep Gemini prompt compact & fast when database exceeds 2,500 names
+    let fullDbSection = "";
+    if (uniqueFullDb.length > 0 && uniqueFullDb.length <= 2500) {
+      fullDbSection = `\nCOMPLETE DATABASE SNAPSHOT (${uniqueFullDb.length} total names, all categories combined):\n${uniqueFullDb.join(", ")}\n`;
+    } else if (verifiedExactPool.length === 0 && constraints.firstLetter) {
+      const targetFirst = constraints.firstLetter.toUpperCase();
+      const closeSample = uniqueFullDb
+        .filter((nm) => cleanEng(nm).charAt(0).toUpperCase() === targetFirst)
+        .slice(0, 300);
+      if (closeSample.length > 0) {
+        fullDbSection = `\nSAME FIRST-LETTER CANDIDATES FROM FULL DATABASE (scanned all ${uniqueFullDb.length} names):\n${closeSample.join(", ")}\n`;
+      }
+    }
 
     const { data, modelUsed } = await runGeminiJsonWithFallback<{
       candidates: string[];
