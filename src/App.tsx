@@ -151,11 +151,31 @@ export default function App() {
     try {
       await signInWithGoogle();
     } catch (err) {
-      const msg =
-        err instanceof Error ? err.message : "Could not sign in right now.";
-      if (!msg.includes("popup-closed-by-user")) {
-        setSyncError("Could not complete Google sign-in. Please try again.");
+      const code =
+        typeof err === "object" && err !== null && "code" in err
+          ? String((err as { code?: unknown }).code || "")
+          : "";
+      if (
+        code === "auth/popup-closed-by-user" ||
+        code === "auth/cancelled-popup-request"
+      ) {
+        return;
       }
+      if (code === "auth/unauthorized-domain") {
+        const host =
+          typeof window !== "undefined" ? window.location.hostname : "this domain";
+        setSyncError(
+          `Sign-in blocked: "${host}" is not authorized in Firebase Console (Authentication → Settings → Authorized domains).`
+        );
+        return;
+      }
+      if (code === "auth/popup-blocked") {
+        setSyncError(
+          "Your browser blocked the Google sign-in popup. Please allow popups for this site and try again."
+        );
+        return;
+      }
+      setSyncError("Could not complete Google sign-in. Please try again.");
     }
   }, []);
 
